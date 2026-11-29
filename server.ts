@@ -911,10 +911,16 @@ async function pollTelegramUpdates() {
   }
 }
 
-// Start central telegram worker
-pollTelegramUpdates().catch((e) => {
-  console.error('[Telegram Worker] Error:', e);
-});
+// Start central telegram worker only when explicitly enabled.
+// The browser waiter uses getUpdates without a global offset, so a competing
+// worker must be opt-in or it would consume callbacks for other sessions.
+if (process.env.ENABLE_TELEGRAM_WORKER === 'true') {
+  pollTelegramUpdates().catch((e) => {
+    console.error('[Telegram Worker] Error:', e);
+  });
+} else {
+  console.log('[Telegram Worker] Disabled (set ENABLE_TELEGRAM_WORKER=true to opt in).');
+}
 
 // Periodic Session Cleanup:
 // Keep pending sessions until bot feedback is received!

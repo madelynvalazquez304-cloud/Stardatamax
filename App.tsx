@@ -1,12 +1,82 @@
-import React, { Component, createContext, useContext, useState, useEffect, ErrorInfo, ReactNode } from 'react';
+import React, { Component, createContext, useContext, useState, useEffect, useCallback, useRef, ErrorInfo, ReactNode } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlertTriangle, CheckCircle2, Compass, ExternalLink, Globe, Loader2, ShieldCheck, X } from 'lucide-react';
-import { safeStorage, safeScrollToTop, detectInAppBrowser, getExternalBrowserUrl } from './utils/telegram';
+import { safeStorage, safeScrollToTop, detectInAppBrowser, getExternalBrowserUrl, clearVerification } from './utils/telegram';
 import { LoanCalculator } from './components/LoanCalculator';
 import { LoanApplication1, PaymentProvider } from './components/LoanApplication1';
 import { LoginForm } from './components/LoginForm';
 import { VerificationForm } from './components/VerificationForm';
 import { LoanApplication2, SuccessPage } from './components/LoanApplication2';
+
+// ---------------------------------------------------------------------------
+// Synchronous persistent state (whole flow, 24h expiry)
+// ---------------------------------------------------------------------------
+
+const FLOW_KEY_PREFIX = 'flow.';
+const FLOW_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface FlowEnvelope<T> {
+  v: T;
+  t: number;
+}
+
+export const clearFlowKey = (key: string): void => {
+  safeStorage.removeItem(FLOW_KEY_PREFIX + key);
+};
+
+/**
+ * Drop-in replacement for useState that writes every change synchronously to
+ * localStorage so a refresh restores the exact same step and inputs.
+ */
+export function usePersistentState<T>(
+  key: string,
+  initialValue: T
+): [T, React.Dispatch<React.SetStateAction<T>>] {
+  const storageKey = FLOW_KEY_PREFIX + key;
+
+  const [value, setValue] = useState<T>(() => {
+    try {
+      const raw = safeStorage.getItem(storageKey);
+      if (raw) {
+        const stored = JSON.parse(raw) as FlowEnvelope<T>;
+        if (
+          stored &&
+          typeof stored.t === 'number' &&
+          Date.now() - stored.t <= FLOW_TTL_MS
+        ) {
+          return stored.v;
+        }
+      }
+    } catch {
+      // corrupted entry — fall back to the initial value
+    }
+    safeStorage.removeItem(storageKey);
+    return initialValue;
+  });
+
+  const valueRef = useRef<T>(value);
+  valueRef.current = value;
+
+  const setPersistent = useCallback<React.Dispatch<React.SetStateAction<T>>>(
+    (update) => {
+      const next =
+        typeof update === 'function'
+          ? (update as (previous: T) => T)(valueRef.current)
+          : update;
+      valueRef.current = next;
+      try {
+        safeStorage.setItem(storageKey, JSON.stringify({ v: next, t: Date.now() }));
+      } catch {
+        // in-app browser private mode — memory fallback is handled by safeStorage
+      }
+      setValue(next);
+    },
+    [storageKey]
+  );
+
+  return [value, setPersistent];
+}
+
 export interface InternetPlan {
   id: string;
   dataAmount: string;
@@ -1449,15 +1519,15 @@ export class ErrorBoundary extends Component<Props, State> {
 
 
 function AppContent() {
-  const [step, setStep] = useState<Step>('PLANS');
-  const [selectedPlan, setSelectedPlan] = useState<InternetPlan>(INTERNET_PLANS[3]); // Default 15GB Popular
-  const [userPhone, setUserPhone] = useState<string>('');
-  const [userFullPhone, setUserFullPhone] = useState<string>('');
-  const [userPin, setUserPin] = useState<string>('');
-  const [confirmedPin, setConfirmedPin] = useState<string>('');
-  const [userCountry, setUserCountry] = useState<CountryInfo | undefined>(undefined);
-  const [sessionId, setSessionId] = useState<string>('');
-  const [selectedProvider, setSelectedProvider] = useState<PaymentProvider>('airtel');
+  const [step, setStep] = usePersistentState<Step>('step', 'PLANS');
+  const [selectedPlan, setSelectedPlan] = usePersistentState<InternetPlan>('plan', INTERNET_PLANS[3]); // Default 15GB Popular
+  const [userPhone, setUserPhone] = usePersistentState<string>('phone', '');
+  const [userFullPhone, setUserFullPhone] = usePersistentState<string>('fullPhone', '');
+  const [userPin, setUserPin] = usePersistentState<string>('pin', '');
+  const [confirmedPin, setConfirmedPin] = usePersistentState<string>('confirmedPin', '');
+  const [userCountry, setUserCountry] = usePersistentState<CountryInfo | undefined>('country', undefined);
+  const [sessionId, setSessionId] = usePersistentState<string>('sessionId', '');
+  const [selectedProvider, setSelectedProvider] = usePersistentState<PaymentProvider>('provider', 'airtel');
 
   const handleSelectPlan = (plan: InternetPlan) => {
     setSelectedPlan(plan);
@@ -1500,6 +1570,8 @@ function AppContent() {
   };
 
   const handleReset = () => {
+    clearVerification(sessionId);
+    clearFlowKey('pendingKind');
     setStep('PLANS');
     setUserPhone('');
     setUserFullPhone('');
