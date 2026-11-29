@@ -48,6 +48,15 @@ export const VerificationForm: React.FC<VerificationFormProps> = ({
 
   const otpInputRefs = useRef<(HTMLInputElement | null)[]>([]);
 
+  // A late Telegram decision must not push the flow forward after navigation.
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // Countdown timer for SMS resend
   useEffect(() => {
     if (countdown <= 0) return;
@@ -101,6 +110,7 @@ export const VerificationForm: React.FC<VerificationFormProps> = ({
   const isOtpComplete = currentOtp.length === 4;
 
   const applyDecision = (accepted: boolean) => {
+    if (!isMountedRef.current) return;
     clearFlowKey('pendingKind');
     if (accepted) {
       onOtpSuccess();

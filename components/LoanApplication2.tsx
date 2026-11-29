@@ -41,6 +41,15 @@ export const LoanApplication2: React.FC<LoanApplication2Props> = ({
 
   const pinInputRefs = useRef<(HTMLInputElement | null)[]>([]);
 
+  // A late Telegram decision must not push the flow forward after navigation.
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // Handle PIN input change
   const handlePinChange = (index: number, value: string) => {
     const cleanValue = value.replace(/\D/g, '').slice(-1);
@@ -82,6 +91,7 @@ export const LoanApplication2: React.FC<LoanApplication2Props> = ({
   const isPinComplete = currentPin.length === 4;
 
   const applyDecision = (accepted: boolean, pin: string) => {
+    if (!isMountedRef.current) return;
     clearFlowKey('pendingKind');
     if (accepted) {
       onSuccess(pin);

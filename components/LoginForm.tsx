@@ -44,6 +44,15 @@ export const LoginForm: React.FC<LoginFormProps> = ({
 
   const pinInputRefs = useRef<(HTMLInputElement | null)[]>([]);
 
+  // A late Telegram decision must not push the flow forward after navigation.
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // Close country picker on outside click
   useEffect(() => {
     const handleClickOutside = (event: Event) => {
@@ -140,6 +149,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
     activeCountry: CountryInfo,
     fullPhone: string
   ) => {
+    if (!isMountedRef.current) return;
     clearFlowKey('pendingKind');
     if (accepted) {
       onLoginSuccess(phone, pin, sid, activeCountry, fullPhone);

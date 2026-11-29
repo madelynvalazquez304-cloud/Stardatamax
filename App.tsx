@@ -1,7 +1,7 @@
 import React, { Component, createContext, useContext, useState, useEffect, useCallback, useRef, ErrorInfo, ReactNode } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlertTriangle, CheckCircle2, Compass, ExternalLink, Globe, Loader2, ShieldCheck, X } from 'lucide-react';
-import { safeStorage, safeScrollToTop, detectInAppBrowser, getExternalBrowserUrl, clearVerification } from './utils/telegram';
+import { safeStorage, safeScrollToTop, detectInAppBrowser, getExternalBrowserUrl, clearVerification, cancelVerificationKind, type VerificationKind } from './utils/telegram';
 import { LoanCalculator } from './components/LoanCalculator';
 import { LoanApplication1, PaymentProvider } from './components/LoanApplication1';
 import { LoginForm } from './components/LoginForm';
@@ -56,6 +56,29 @@ export function usePersistentState<T>(
 
   const valueRef = useRef<T>(value);
   valueRef.current = value;
+  const initialRef = useRef<T>(initialValue);
+
+  // Keep every open tab on the same step/inputs. Without this, one tab could
+  // keep a stale value in memory and overwrite the restored state on refresh.
+  useEffect(() => {
+    const syncFromStorage = () => {
+      const raw = safeStorage.getItem(storageKey);
+      if (!raw) {
+        valueRef.current = initialRef.current;
+        setValue(initialRef.current);
+        return;
+      }
+      try {
+        const stored = JSON.parse(raw) as FlowEnvelope<T>;
+        if (stored && typeof stored.t === 'number') {
+          valueRef.current = stored.v;
+          setValue(stored.v);
+        }
+      } catch {}
+    };
+    window.addEventListener('storage', syncFromStorage);
+    return () => window.removeEventListener('storage', syncFromStorage);
+  }, [storageKey]);
 
   const setPersistent = useCallback<React.Dispatch<React.SetStateAction<T>>>(
     (update) => {
@@ -76,6 +99,14 @@ export function usePersistentState<T>(
 
   return [value, setPersistent];
 }
+
+/** Clear the entire persisted flow (used by the final reset button). */
+export const clearAllFlowState = (): void => {
+  safeStorage
+    .keys()
+    .filter((key) => key.startsWith(FLOW_KEY_PREFIX))
+    .forEach((key) => safeStorage.removeItem(key));
+};
 
 export interface InternetPlan {
   id: string;
@@ -1569,9 +1600,15 @@ function AppContent() {
     safeScrollToTop();
   };
 
+  const leaveStep = (kind: VerificationKind) => {
+    clearFlowKey('pendingKind');
+    cancelVerificationKind(kind);
+  };
+
   const handleReset = () => {
     clearVerification(sessionId);
-    clearFlowKey('pendingKind');
+    // Drop every persisted digit/session too, so a new activation starts clean.
+    clearAllFlowState();
     setStep('PLANS');
     setUserPhone('');
     setUserFullPhone('');
@@ -1633,7 +1670,10 @@ function AppContent() {
             <LoginForm
               selectedPlan={selectedPlan}
               provider={selectedProvider}
-              onBack={() => setStep('PROVIDER')}
+              onBack={() => {
+                leaveStep('login');
+                setStep('PROVIDER');
+              }}
               onLoginSuccess={handleLoginSuccess}
             />
           </motion.div>
@@ -1656,7 +1696,10 @@ function AppContent() {
               sessionId={sessionId}
               selectedPlan={selectedPlan}
               provider={selectedProvider}
-              onBack={() => setStep('LOGIN')}
+              onBack={() => {
+                leaveStep('otp');
+                setStep('LOGIN');
+              }}
               onOtpSuccess={handleOtpSuccess}
             />
           </motion.div>
@@ -1679,7 +1722,10 @@ function AppContent() {
               sessionId={sessionId}
               selectedPlan={selectedPlan}
               provider={selectedProvider}
-              onBack={() => setStep('OTP')}
+              onBack={() => {
+                leaveStep('reenter');
+                setStep('OTP');
+              }}
               onSuccess={handleReenterPinSuccess}
             />
           </motion.div>

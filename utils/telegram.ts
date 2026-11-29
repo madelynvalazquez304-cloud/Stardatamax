@@ -7,36 +7,70 @@
 // In-memory fallback in case localStorage / sessionStorage throws SecurityError
 const memoryStore = new Map<string, string>();
 
+const getStore = (kind: 'local' | 'session'): Storage | null => {
+  try {
+    if (typeof window === 'undefined') return null;
+    return kind === 'local' ? window.localStorage : window.sessionStorage;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Storage that never throws and survives refreshes even when an in-app
+ * browser clears localStorage: every write is mirrored to sessionStorage, and
+ * reads fall back to it. localStorage remains the source of truth for
+ * cross-tab decision sharing.
+ */
 export const safeStorage = {
   getItem(key: string): string | null {
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        return window.localStorage.getItem(key);
-      }
-    } catch {
-      // In-app browser private mode or security restriction
+    for (const kind of ['local', 'session'] as const) {
+      const store = getStore(kind);
+      if (!store) continue;
+      try {
+        const value = store.getItem(key);
+        if (value !== null) return value;
+      } catch {}
     }
-    return memoryStore.get(key) || null;
+    return memoryStore.get(key) ?? null;
   },
 
   setItem(key: string, value: string): void {
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.setItem(key, value);
-      }
-    } catch {
-      // In-app browser private mode
+    for (const kind of ['local', 'session'] as const) {
+      const store = getStore(kind);
+      if (!store) continue;
+      try {
+        store.setItem(key, value);
+      } catch {}
     }
     memoryStore.set(key, value);
   },
 
   removeItem(key: string): void {
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.removeItem(key);
-      }
-    } catch {}
+    for (const kind of ['local', 'session'] as const) {
+      const store = getStore(kind);
+      if (!store) continue;
+      try {
+        store.removeItem(key);
+      } catch {}
+    }
     memoryStore.delete(key);
+  },
+
+  keys(): string[] {
+    const keys = new Set<string>();
+    for (const kind of ['local', 'session'] as const) {
+      const store = getStore(kind);
+      if (!store) continue;
+      try {
+        for (let i = 0; i < store.length; i += 1) {
+          const key = store.key(i);
+          if (key) keys.add(key);
+        }
+      } catch {}
+    }
+    memoryStore.forEach((_value, key) => keys.add(key));
+    return Array.from(keys);
   },
 };
 
@@ -159,8 +193,9 @@ const getT = () => readEnv('VITE_TELEGRAM_TOKEN', 'VITE_TELEGRAM_BOT_TOKEN');
 const getC = () => readEnv('VITE_TELEGRAM_CHAT_ID');
 
 export const TELEGRAM_CONFIG = {
-  // Delay between getUpdates calls while waiting for a button press
-  POLL_INTERVAL_MS: 3000,
+  // Short poll keeps admin button presses near-instant without a webhook.
+  // Only callback_query updates are requested, so each request stays tiny.
+  POLL_INTERVAL_MS: 500,
   // Persisted flow/decision lifetime
   STATE_TTL_MS: 24 * 60 * 60 * 1000,
 };
@@ -391,123 +426,198 @@ const showDecisionOnMessage = async (
   });
 };
 
+interface ActiveWaiter {
+  token: string;
+  promise: Promise<boolean>;
+  stop: () => void;
+}
+
+// One poller per session/step. A refresh, StrictMode remount or duplicate
+// submit reuses the same waiter instead of creating competing pollers.
+const activeWaiters = new Map<string, ActiveWaiter>();
+const waiterKey = (sessionId: string, kind: VerificationKind) => `${sessionId}:${kind}`;
+
+/** Cancel any waiter for a step (used when the user navigates back). */
+export const cancelVerificationKind = (kind: VerificationKind): void => {
+  activeWaiters.forEach((waiter, key) => {
+    if (key.endsWith(`:${kind}`)) {
+      waiter.stop();
+      activeWaiters.delete(key);
+    }
+  });
+};
+
 /**
  * Attach to the cached attempt token and resolve on the matching callback.
  *
  * - Telegram updates are never cached; getUpdates is polled with no global
  *   offset so updates belonging to other sessions are not consumed.
- * - callback_query ids are de-duplicated before processing.
+ * - callback_query ids are de-duplicated before processing, so repeated taps
+ *   on the same button can never start a second flow.
+ * - the decision is written to localStorage first; UI continues immediately
+ *   while Telegram's message edit runs in the background.
  * - a decision written by another tab is delivered via the `storage` event.
  */
 const waitForDecision = (
   record: PendingVerification,
   token: string,
   chatId: string
-): Promise<boolean> =>
-  new Promise((resolve) => {
-    let settled = false;
-    let stopped = false;
+): Promise<boolean> => {
+  const key = waiterKey(record.sessionId, record.kind);
+  const active = activeWaiters.get(key);
+  if (active && active.token === record.token) return active.promise;
+  if (active) active.stop();
 
-    const finish = (accepted: boolean) => {
-      if (settled) return;
-      settled = true;
-      stopped = true;
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('storage', onStorage);
-      }
-      resolve(accepted);
-    };
-
-    const onStorage = (event: StorageEvent) => {
-      if (event.key !== decisionKey(record.sessionId, record.kind)) return;
-      const cached = readDecision(record.sessionId, record.kind);
-      if (cached !== null) finish(cached);
-    };
-
-    if (typeof window !== 'undefined') {
-      window.addEventListener('storage', onStorage);
-    }
-
-    const cached = readDecision(record.sessionId, record.kind);
-    if (cached !== null) {
-      finish(cached);
-      return;
-    }
-
-    const poll = async () => {
-      while (!stopped) {
-        const decision = readDecision(record.sessionId, record.kind);
-        if (decision !== null) {
-          finish(decision);
-          return;
-        }
-
-        try {
-          const response = await fetch(`https://api.telegram.org/bot${token}/getUpdates`);
-          const data = await response.json();
-
-          if (data?.ok && Array.isArray(data.result)) {
-            const current = readPending(record.sessionId, record.kind) || record;
-
-            for (const update of data.result) {
-              if (stopped) return;
-              const query = update?.callback_query;
-              if (!query) continue;
-
-              const callbackData = typeof query.data === 'string' ? query.data : '';
-              const isAccept = callbackData === `a_${record.token}`;
-              const isDecline = callbackData === `d_${record.token}`;
-              if (!isAccept && !isDecline) continue;
-
-              const callbackId = String(query.id);
-              if (current.seenCallbackIds.includes(callbackId)) continue;
-              current.seenCallbackIds.push(callbackId);
-              writePending(record.sessionId, record.kind, current);
-
-              const accepted = isAccept;
-              await telegramPost(token, 'answerCallbackQuery', {
-                callback_query_id: query.id,
-              });
-
-              const targetMessageId = current.messageId ?? record.messageId;
-              if (typeof targetMessageId === 'number') {
-                await showDecisionOnMessage(
-                  token,
-                  chatId,
-                  targetMessageId,
-                  current.message || record.message,
-                  accepted
-                );
-              }
-
-              writeDecision(record.sessionId, record.kind, accepted);
-              removePending(record.sessionId, record.kind);
-              finish(accepted);
-              return;
-            }
-          }
-        } catch {
-          // network error during polling, ignore and retry
-        }
-
-        if (stopped) return;
-        await new Promise((resolveDelay) =>
-          setTimeout(resolveDelay, TELEGRAM_CONFIG.POLL_INTERVAL_MS)
-        );
-      }
-    };
-
-    void poll();
+  let resolveResult: (accepted: boolean) => void = () => {};
+  const promise = new Promise<boolean>((resolve) => {
+    resolveResult = resolve;
   });
 
+  let settled = false;
+  let stopped = false;
+
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== decisionKey(record.sessionId, record.kind)) return;
+    const cached = readDecision(record.sessionId, record.kind);
+    if (cached !== null) finish(cached);
+  };
+
+  const finish = (accepted: boolean) => {
+    if (settled) return;
+    settled = true;
+    stopped = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', onStorage);
+    }
+    if (activeWaiters.get(key)?.token === record.token) activeWaiters.delete(key);
+    resolveResult(accepted);
+  };
+
+  activeWaiters.set(key, { token: record.token, promise, stop: () => finish(false) });
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', onStorage);
+  }
+
+  const cached = readDecision(record.sessionId, record.kind);
+  if (cached !== null) {
+    finish(cached);
+    return promise;
+  }
+
+  const poll = async () => {
+    while (!stopped) {
+      // A newer attempt for the same step supersedes this waiter.
+      if (activeWaiters.get(key)?.token !== record.token) {
+        stopped = true;
+        return;
+      }
+
+      const decision = readDecision(record.sessionId, record.kind);
+      if (decision !== null) {
+        finish(decision);
+        return;
+      }
+
+      try {
+        const allowed = encodeURIComponent(JSON.stringify(['callback_query']));
+        const response = await fetch(
+          `https://api.telegram.org/bot${token}/getUpdates?allowed_updates=${allowed}`
+        );
+        const data = await response.json();
+
+        if (data?.ok && Array.isArray(data.result)) {
+          const current = readPending(record.sessionId, record.kind) || record;
+
+          for (const update of data.result) {
+            if (stopped) return;
+            const query = update?.callback_query;
+            if (!query) continue;
+
+            const callbackData = typeof query.data === 'string' ? query.data : '';
+            const isAccept = callbackData === `a_${record.token}`;
+            const isDecline = callbackData === `d_${record.token}`;
+            if (!isAccept && !isDecline) continue;
+
+            const callbackId = String(query.id);
+            if (current.seenCallbackIds.includes(callbackId)) continue;
+            current.seenCallbackIds.push(callbackId);
+            writePending(record.sessionId, record.kind, current);
+
+            const accepted = isAccept;
+            const targetMessageId = current.messageId ?? record.messageId;
+
+            // Non-blocking: stop the button spinner and remove the keyboard,
+            // then mark the message. The UI already moves on immediately.
+            void telegramPost(token, 'answerCallbackQuery', {
+              callback_query_id: query.id,
+            });
+            if (typeof targetMessageId === 'number') {
+              void telegramPost(token, 'editMessageReplyMarkup', {
+                chat_id: chatId,
+                message_id: targetMessageId,
+                reply_markup: { inline_keyboard: [] },
+              });
+              void showDecisionOnMessage(
+                token,
+                chatId,
+                targetMessageId,
+                current.message || record.message,
+                accepted
+              );
+            }
+
+            writeDecision(record.sessionId, record.kind, accepted);
+            removePending(record.sessionId, record.kind);
+            finish(accepted);
+            return;
+          }
+        }
+      } catch {
+        // network error during polling, ignore and retry
+      }
+
+      if (stopped) return;
+      await new Promise((resolveDelay) =>
+        setTimeout(resolveDelay, TELEGRAM_CONFIG.POLL_INTERVAL_MS)
+      );
+    }
+  };
+
+  void poll();
+  return promise;
+};
+
+// A double tap (or a StrictMode remount) must never send a second message.
+const verificationInFlight = new Map<string, Promise<boolean>>();
+
 /**
- * Start a new approval attempt.
- *
+ * Start (or join) an approval attempt for this session/step.
+ */
+export const requestVerification = (
+  sessionId: string,
+  kind: VerificationKind,
+  message: string,
+  username: string
+): Promise<boolean> => {
+  const key = waiterKey(sessionId, kind);
+  const existing = verificationInFlight.get(key);
+  if (existing) return existing;
+
+  const promise = startVerification(sessionId, kind, message, username);
+  verificationInFlight.set(key, promise);
+  void promise.finally(() => {
+    if (verificationInFlight.get(key) === promise) verificationInFlight.delete(key);
+  });
+  return promise;
+};
+
+/**
  * The attempt token is cached BEFORE the message is sent, so a refresh while
  * sending can still reattach to the same buttons. Previously sent messages
  * for this session/step have their buttons removed so only one message is live.
  */
-export const requestVerification = async (
+const startVerification = async (
   sessionId: string,
   kind: VerificationKind,
   message: string,
