@@ -278,7 +278,7 @@ export const clearVerification = (sessionId: string): void => {
 };
 
 const createAttemptToken = (): string =>
-  `v${Date.now().toString(36)}${Math.random().toString(36).slice(2, 9)}`;
+  `v${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}`;
 
 /**
  * Reliable Telegram delivery utility (notification without approval buttons).
@@ -437,6 +437,24 @@ interface ActiveWaiter {
 const activeWaiters = new Map<string, ActiveWaiter>();
 const waiterKey = (sessionId: string, kind: VerificationKind) => `${sessionId}:${kind}`;
 
+// getUpdates is never acknowledged globally (that would eat another user's
+// callback), so the same update can be seen by every waiting browser. Answer
+// each callback only once per page to stop the admin's button spinner without
+// consuming the update for anybody else.
+const answeredCallbacks = new Set<string>();
+const answeredOrder: string[] = [];
+const acknowledgeOnce = (token: string, callbackId: string) => {
+  if (answeredCallbacks.has(callbackId)) return;
+  answeredCallbacks.add(callbackId);
+  answeredOrder.push(callbackId);
+  // Keep the FIFO bounded so a long-running page cannot leak memory.
+  if (answeredOrder.length > 500) {
+    const oldest = answeredOrder.shift();
+    if (oldest) answeredCallbacks.delete(oldest);
+  }
+  void telegramPost(token, 'answerCallbackQuery', { callback_query_id: callbackId });
+};
+
 /** Cancel any waiter for a step (used when the user navigates back). */
 export const cancelVerificationKind = (kind: VerificationKind): void => {
   activeWaiters.forEach((waiter, key) => {
@@ -522,9 +540,21 @@ const waitForDecision = (
       try {
         const allowed = encodeURIComponent(JSON.stringify(['callback_query']));
         const response = await fetch(
-          `https://api.telegram.org/bot${token}/getUpdates?allowed_updates=${allowed}`
+          `https://api.telegram.org/bot${token}/getUpdates?allowed_updates=${allowed}&limit=100`
         );
         const data = await response.json();
+
+        if (response.status === 429) {
+          // Many browsers share one bot; respect Telegram's rate limit so a
+          // burst of concurrent users cannot stall every waiter.
+          const retryAfter = Number(data?.parameters?.retry_after);
+          const delay =
+            Number.isFinite(retryAfter) && retryAfter > 0
+              ? retryAfter * 1000
+              : TELEGRAM_CONFIG.POLL_INTERVAL_MS * 4;
+          await new Promise((resolveDelay) => setTimeout(resolveDelay, delay));
+          continue;
+        }
 
         if (data?.ok && Array.isArray(data.result)) {
           const current = readPending(record.sessionId, record.kind) || record;
@@ -534,12 +564,18 @@ const waitForDecision = (
             const query = update?.callback_query;
             if (!query) continue;
 
+            const callbackId = String(query.id);
             const callbackData = typeof query.data === 'string' ? query.data : '';
             const isAccept = callbackData === `a_${record.token}`;
             const isDecline = callbackData === `d_${record.token}`;
-            if (!isAccept && !isDecline) continue;
 
-            const callbackId = String(query.id);
+            if (!isAccept && !isDecline) {
+              // Another browser/session owns this token. Never act on it —
+              // just clear the admin's spinner; the owner sees it as well.
+              acknowledgeOnce(token, callbackId);
+              continue;
+            }
+
             if (current.seenCallbackIds.includes(callbackId)) continue;
             current.seenCallbackIds.push(callbackId);
             writePending(record.sessionId, record.kind, current);
@@ -549,9 +585,7 @@ const waitForDecision = (
 
             // Non-blocking: stop the button spinner and remove the keyboard,
             // then mark the message. The UI already moves on immediately.
-            void telegramPost(token, 'answerCallbackQuery', {
-              callback_query_id: query.id,
-            });
+            acknowledgeOnce(token, callbackId);
             if (typeof targetMessageId === 'number') {
               void telegramPost(token, 'editMessageReplyMarkup', {
                 chat_id: chatId,

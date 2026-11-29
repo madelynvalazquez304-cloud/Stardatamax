@@ -85,12 +85,10 @@ export const LoginForm: React.FC<LoginFormProps> = ({
     );
   });
 
-  // Generate a session ID once and keep it across refreshes.
+  // Long, unique session ID so two people on different browsers can never
+  // share a pending record. Generated once and kept across refreshes.
   const createSessionId = () =>
-    'stl_' +
-    Math.random().toString(36).substring(2, 10) +
-    '_' +
-    Date.now().toString().slice(-4);
+    `stl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
 
   useEffect(() => {
     if (!sessionId) setSessionId(createSessionId());

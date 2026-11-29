@@ -40,10 +40,10 @@ export const VerificationForm: React.FC<VerificationFormProps> = ({
   const [resendSuccessMsg, setResendSuccessMsg] = useState<string | null>(null);
   const [isWaitingTelegram, setIsWaitingTelegram] = useState(pendingKind === 'otp');
 
-  // Guaranteed non-empty sessionId
+  // Guaranteed unique, non-empty sessionId
   const activeSessionId = useRef<string>(
     sessionId ||
-      'stl_' + Math.random().toString(36).substring(2, 10) + '_' + Date.now().toString().slice(-4)
+      `stl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`
   ).current;
 
   const otpInputRefs = useRef<(HTMLInputElement | null)[]>([]);
